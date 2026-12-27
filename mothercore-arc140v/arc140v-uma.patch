@@ -1,0 +1,427 @@
+diff --git a/apps/mothercore-launcher/src/system.rs b/apps/mothercore-launcher/src/system.rs
+index 44ae7e5..0a3f5c4 100644
+--- a/apps/mothercore-launcher/src/system.rs
++++ b/apps/mothercore-launcher/src/system.rs
+@@ -31,6 +31,9 @@ pub struct Hardware {
+     /// The card has no Resizable BAR at all (an NVIDIA card before the RTX 30, 1.7.6): no BIOS
+     /// setting turns it on.
+     pub bar_none: bool,
++    /// The graphics share the PC's memory (Intel's Arc 140V and other integrated ones):
++    /// `vram_gb` is then what the layer plays them as, a part of `ram_gb`.
++    pub uma: bool,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
+@@ -314,8 +317,8 @@ pub fn fits_output(w: u32, h: u32) -> bool {
+ }
+ 
+ /// `mothercore.exe adapter`'s card: name, memory in GB, Resizable BAR in use, the card's own BAR,
+-/// and whether the card has none at all.
+-type AdapterLine = (String, f64, Option<bool>, Option<bool>, bool);
++/// whether the card has none at all, and whether it shares the PC's memory.
++type AdapterLine = (String, f64, Option<bool>, Option<bool>, bool, bool);
+ 
+ /// What `mothercore.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
+ fn layer_adapter(layer: &Layer) -> Option<AdapterLine> {
+@@ -324,7 +327,7 @@ fn layer_adapter(layer: &Layer) -> Option<AdapterLine> {
+     adapter_line(&String::from_utf8_lossy(&out.stdout))
+ }
+ 
+-/// `mothercore.exe adapter`'s line (`name\tMiB\t0xVVVV[\trebar=on|off[\tbar=on|off|none|unknown]]`):
++/// `mothercore.exe adapter`'s line (`name\tMiB\t0xVVVV[\trebar=on|off[\tbar=on|off|none|unknown[\tuma=on]]]`):
+ /// the card, its memory in GB, Resizable BAR in use where the line says it (1.7.4 and later),
+ /// the card's own BAR (1.7.5), and whether the card has none at all (`none`, 1.7.6: off).
+ fn adapter_line(text: &str) -> Option<AdapterLine> {
+@@ -340,12 +343,16 @@ fn adapter_line(text: &str) -> Option<AdapterLine> {
+         "off" | "none" => Some(false),
+         _ => None,
+     });
+-    Some((name, mib / 1024.0, rebar, bar, said == Some("none")))
++    Some((name, mib / 1024.0, rebar, bar, said == Some("none"), rest.contains(&"uma=on")))
+ }
+ 
+ pub fn hardware(layer: Option<&Layer>) -> Hardware {
+-    let (mut gpu, mut vram_gb, rebar, bar, bar_none) =
+-        layer.and_then(layer_adapter).unwrap_or_else(|| ("?".to_owned(), 0.0, None, None, false));
++    let (mut gpu, mut vram_gb, mut rebar, mut bar, bar_none, uma) =
++        layer.and_then(layer_adapter).unwrap_or_else(|| ("?".to_owned(), 0.0, None, None, false, false));
++    if uma {
++        // No bus between the processor and its own memory: no Resizable BAR to turn on.
++        (rebar, bar) = (None, None);
++    }
+     if vram_gb <= 0.0
+         && let Some((name, _, mem)) = adapters().into_iter().max_by_key(|a| a.2)
+         && mem > 0
+@@ -357,7 +364,7 @@ pub fn hardware(layer: Option<&Layer>) -> Hardware {
+     let (ram, _) = memory();
+     let (pf_avail, pf_total) = pagefile();
+     let driver = driver_of(&gpu);
+-    Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), pagefile_total_gb: pf_total as f64 / f64::from(1u32 << 30), pagefile_avail_gb: pf_avail as f64 / f64::from(1u32 << 30), driver, rebar, bar, bar_none }
++    Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), pagefile_total_gb: pf_total as f64 / f64::from(1u32 << 30), pagefile_avail_gb: pf_avail as f64 / f64::from(1u32 << 30), driver, rebar, bar, bar_none, uma }
+ }
+ 
+ /// The version of [`recommendation`]: a launcher that finds an older one in its settings
+@@ -381,6 +388,9 @@ pub const RECO_VERSION: &str = "3";
+ /// by the card since 1.6.4 (`mothercore_gpu` `pager`): a value pinned in the launcher stays the
+ /// same on every card. On cards of 12 GB and more the budget is not what holds textures
+ /// back: the title upgrades at most 5 a frame, and more fill a new scene sooner.
++///
++/// Graphics that share the PC's memory are slower than a card of the size they are played as:
++/// 1080p at most, 720 lines drawn, 30 frames a second. Conservative, not measured on them.
+ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
+     let screen = format!("{}x{}", hw.screen_w, hw.screen_h);
+     let sizes: Vec<(&str, u32, u32)> = RES_SIZES
+@@ -406,6 +416,7 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
+         };
+         largest(aspect).or_else(|| largest(16.0 / 9.0)).unwrap_or_else(|| "1280x720".to_owned())
+     };
++    let res = if hw.uma && hw.screen_w >= 1920 && hw.screen_h >= 1080 { "1920x1080".to_owned() } else { res };
+     // `monitor` (the screen's own size) has its height in the screen, not in its text.
+     let h: u32 = if res == "monitor" { hw.screen_h } else { res.split_once('x').and_then(|(_, h)| h.parse().ok()).unwrap_or(1080) };
+     let v = hw.vram_gb;
+@@ -429,7 +440,12 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
+     if g.contains("NVIDIA") && g.contains("RTX") {
+         upscaler = upscaler.replacen("fsr ", "dlss ", 1);
+     }
+-    let rate = if hw.hz >= 59 {
++    if hw.uma && h > 720 {
++        upscaler = "fsr quality".to_owned();
++    }
++    let rate = if hw.uma {
++        "30"
++    } else if hw.hz >= 59 {
+         "60"
+     } else if hw.hz >= 40 {
+         "40"
+@@ -590,7 +606,7 @@ mod tests {
+     }
+ 
+     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
+-        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, pagefile_total_gb: 48.0, pagefile_avail_gb: 40.0, driver: None, rebar: None, bar: None, bar_none: false }
++        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, pagefile_total_gb: 48.0, pagefile_avail_gb: 40.0, driver: None, rebar: None, bar: None, bar_none: false, uma: false }
+     }
+ 
+     #[test]
+@@ -619,7 +635,7 @@ mod tests {
+ 
+     #[test]
+     fn the_adapter_line_says_resizable_bar_where_it_can() {
+-        let (name, gb, rebar, bar, none) = adapter_line("D3D12 runtime: ...\nNVIDIA GeForce RTX 3060 Ti\t8192\t0x10de\trebar=off\n").unwrap();
++        let (name, gb, rebar, bar, none, _) = adapter_line("D3D12 runtime: ...\nNVIDIA GeForce RTX 3060 Ti\t8192\t0x10de\trebar=off\n").unwrap();
+         assert_eq!((name.as_str(), gb, rebar, bar, none), ("NVIDIA GeForce RTX 3060 Ti", 8.0, Some(false), None, false));
+         // A card with none at all: off, and said so.
+         let line = adapter_line("NVIDIA GeForce RTX 2060 SUPER\t8192\t0x10de\trebar=off\tbar=none").unwrap();
+@@ -629,6 +645,10 @@ mod tests {
+         let line = adapter_line("NVIDIA GeForce RTX 4070\t12282\t0x10de\trebar=off\tbar=on").unwrap();
+         assert_eq!((line.2, line.3), (Some(false), Some(true)));
+         assert_eq!(adapter_line("X\t8192\t0x1002\trebar=off\tbar=unknown").unwrap().3, None);
++        // Graphics that share the PC's memory say so; a separate card does not.
++        let line = adapter_line("Intel(R) Arc(TM) 140V GPU (16GB)\t8064\t0x8086\trebar=off\tbar=on\tuma=on").unwrap();
++        assert_eq!((line.0.as_str(), line.1, line.5), ("Intel(R) Arc(TM) 140V GPU (16GB)", 7.875, true));
++        assert!(!adapter_line("NVIDIA GeForce RTX 4070\t12282\t0x10de\trebar=off\tbar=on").unwrap().5);
+         // An older mothercore.exe says nothing of it.
+         assert_eq!(adapter_line("AMD Radeon RX 7800 XT\t16368\t0x1002").unwrap().2, None);
+     }
+@@ -671,6 +691,18 @@ mod tests {
+         assert_eq!(r.iter().map(|x| x.1.as_str()).skip(3).collect::<Vec<_>>(), ["full", "series-x", "default", "20"]);
+     }
+ 
++    #[test]
++    fn shared_memory_graphics_get_a_lighter_suggestion() {
++        let of = |v, w, h| {
++            let hw = Hardware { uma: true, ..hw("Intel(R) Arc(TM) 140V GPU (16GB)", v, w, h, 120) };
++            recommendation(&hw).into_iter().map(|x| x.1).collect::<Vec<_>>()
++        };
++        // A 2880x1800 laptop with 32 GB, then one with 16 GB, then a small screen.
++        assert_eq!(of(7.9, 2880, 1800), ["1920x1080", "fsr quality", "30", "1 level down", "series-s", "default", "default", "off"]);
++        assert_eq!(of(6.0, 1920, 1200), ["1920x1080", "fsr quality", "30", "2 levels down", "series-s", "default", "default", "off"]);
++        assert_eq!(of(7.9, 1280, 720)[..2], ["1280x720", "fsr native"]);
++    }
++
+     #[test]
+     fn amd_cards_are_known_by_name() {
+         assert!(is_amd("AMD Radeon RX 7800 XT"));
+diff --git a/apps/mothercore-launcher/src/ui.rs b/apps/mothercore-launcher/src/ui.rs
+index ad54c84..9c5f462 100644
+--- a/apps/mothercore-launcher/src/ui.rs
++++ b/apps/mothercore-launcher/src/ui.rs
+@@ -2826,11 +2826,12 @@ impl App {
+                 };
+                 let (rebar, rebar_col) = match hw.rebar {
+                     Some(true) => ("Enabled", c::good()),
++                    _ if hw.uma => ("Not needed (shared memory)", c::good()),
+                     _ => ("Not detected", c::sub()),
+                 };
+                 card(ui, "GPU and display", "", true, |ui| {
+                     row(ui, "Adapter", &hw.gpu, c::text());
+-                    row(ui, "VRAM", &format!("{:.1} GB", hw.vram_gb), c::text());
++                    row(ui, "VRAM", &format!("{:.1} GB{}", hw.vram_gb, if hw.uma { " of the system RAM" } else { "" }), c::text());
+                     row(ui, "Driver", &driver, driver_col);
+                     row(ui, "Display", &format!("{}×{} @ {} Hz", hw.screen_w, hw.screen_h, hw.hz), c::text());
+                     row(ui, "Resizable BAR", rebar, rebar_col);
+@@ -4840,7 +4841,7 @@ mod tests {
+         std::fs::create_dir_all(dir.join("bin").join("dittosr")).unwrap();
+         let (mut app, _ctx) = app_in(&dir);
+         app.has_nvidia = true;
+-        app.hw = Some(Hardware { gpu: "NVIDIA GeForce RTX 5070".into(), vram_gb: 12.0, screen_w: 2560, screen_h: 1440, hz: 240, ram_gb: 32.0, pagefile_total_gb: 48.0, pagefile_avail_gb: 40.0, driver: None, rebar: None, bar: None, bar_none: false });
++        app.hw = Some(Hardware { gpu: "NVIDIA GeForce RTX 5070".into(), vram_gb: 12.0, screen_w: 2560, screen_h: 1440, hz: 240, ram_gb: 32.0, pagefile_total_gb: 48.0, pagefile_avail_gb: 40.0, driver: None, rebar: None, bar: None, bar_none: false, uma: false });
+         let offers = |key: &str, value: &str| assert!(app.choices(key).0.iter().any(|v| v == value), "{key} = {value}");
+         for value in ["auto", "on", "off"] {
+             offers("ds_triggers", value);
+@@ -4878,7 +4879,7 @@ mod tests {
+         std::fs::write(dir.join("bin").join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+         let (mut app, ctx) = app_in(&dir);
+         app.has_nvidia = true;
+-        app.hw = Some(Hardware { gpu: "NVIDIA GeForce RTX 5070".into(), vram_gb: 12.0, screen_w: 2560, screen_h: 1440, hz: 240, ram_gb: 32.0, pagefile_total_gb: 48.0, pagefile_avail_gb: 40.0, driver: None, rebar: None, bar: None, bar_none: false });
++        app.hw = Some(Hardware { gpu: "NVIDIA GeForce RTX 5070".into(), vram_gb: 12.0, screen_w: 2560, screen_h: 1440, hz: 240, ram_gb: 32.0, pagefile_total_gb: 48.0, pagefile_avail_gb: 40.0, driver: None, rebar: None, bar: None, bar_none: false, uma: false });
+         assert!(play::has_dlss(app.root.layer.as_ref()));
+         // The shipped default stays `default` on an RTX card with its DLSS DLL present, through
+         // startup frames as well.
+diff --git a/apps/mothercore/src/main.rs b/apps/mothercore/src/main.rs
+index e7e26e8..0d45319 100644
+--- a/apps/mothercore/src/main.rs
++++ b/apps/mothercore/src/main.rs
+@@ -611,7 +611,7 @@ fn main() -> Result<()> {
+         #[cfg(windows)]
+         Command::Unzip { archive, dir, members } => fetch::unzip(&archive, &dir, &members),
+         Command::Adapter => match mothercore_hle::host_adapter() {
+-            Some((name, bytes, vendor, maps, bar, lacks)) => {
++            Some((name, bytes, vendor, maps, bar, lacks, uma)) => {
+                 // rebar: the layer maps the card's memory (Resizable BAR in use); bar: the card's
+                 // own BAR is large (on in the BIOS), known or not; none: the card has no
+                 // Resizable BAR at all (no BIOS setting gives it one).
+@@ -621,7 +621,9 @@ fn main() -> Result<()> {
+                     Some(false) => "off",
+                     None => "unknown",
+                 };
+-                println!("{name}\t{}\t{vendor:#06x}\trebar={}\tbar={bar}", bytes >> 20, if maps { "on" } else { "off" });
++                // uma: it shares the PC's memory; the size is what the layer plays it as.
++                let uma = if uma { "\tuma=on" } else { "" };
++                println!("{name}\t{}\t{vendor:#06x}\trebar={}\tbar={bar}{uma}", bytes >> 20, if maps { "on" } else { "off" });
+                 Ok(())
+             }
+             None => anyhow::bail!("no graphics card makes a device the layer can use"),
+diff --git a/crates/mothercore-gpu/src/cardmem.rs b/crates/mothercore-gpu/src/cardmem.rs
+index 8bc83fc..28a6a85 100644
+--- a/crates/mothercore-gpu/src/cardmem.rs
++++ b/crates/mothercore-gpu/src/cardmem.rs
+@@ -226,7 +226,7 @@ fn look() -> (Option<Figures>, u64) {
+     }
+     let asked = ASKED.load(Relaxed);
+     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
+-        budget: if asked == 0 { system } else { system.min(asked) },
++        budget: crate::uma::budget(system, asked, crate::uma::of_host(host)),
+         system,
+         used,
+     });
+diff --git a/crates/mothercore-gpu/src/host.rs b/crates/mothercore-gpu/src/host.rs
+index 2eeb9a4..31c71cc 100644
+--- a/crates/mothercore-gpu/src/host.rs
++++ b/crates/mothercore-gpu/src/host.rs
+@@ -3601,9 +3601,10 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+ /// layer no upload heaps), by the
+ /// same choice as [`create_host_device`] (and whether the card cannot have one at all,
+ /// [`crate::bar::card_lacks_bar`]; on a PC with an integrated and a
+-/// separate card, the high-performance one). `None`: no card makes a device the
++/// separate card, the high-performance one), and whether it shares the PC's memory (its
++/// memory is then what it is played as, [`crate::uma`]). `None`: no card makes a device the
+ /// layer can use.
+-pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool)> {
++pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, bool)> {
+     // SAFETY: device creation and plain queries; the device is dropped here.
+     let (device, desc) = unsafe { select_host_adapter() }.ok()?;
+     let desc = match desc {
+@@ -3636,7 +3637,9 @@ pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool)> {
+     // that cannot have one is small without asking Vulkan.
+     let lacks = crate::bar::card_lacks_bar(desc.VendorId, desc.DeviceId);
+     let bar = if lacks { Some(false) } else { crate::bar::large_bar(desc.VendorId, desc.DeviceId) };
+-    Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64, desc.VendorId, maps, bar, lacks))
++    let uma = crate::uma::card_memory(&device, &desc);
++    let bytes = uma.unwrap_or(desc.DedicatedVideoMemory as u64);
++    Some((String::from_utf16_lossy(&desc.Description[..end]), bytes, desc.VendorId, maps, bar, lacks, uma.is_some()))
+ }
+ 
+ /// [`create_host_device`]'s choice: the device and, where the enumeration
+@@ -18265,11 +18268,18 @@ impl Host {
+     /// The host adapter's dedicated video memory in bytes (its physical
+     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
+     /// budget this does not move with other processes or `--card-budget`.
++    /// An adapter that shares the PC's memory gives what it is played as
++    /// ([`crate::uma`]).
+     pub(crate) fn adapter_memory(&self) -> u64 {
+-        self.adapter
+-            .as_ref()
+-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+-            .map_or(0, |d| d.DedicatedVideoMemory as u64)
++        crate::uma::of_host(self)
++            .or_else(|| self.adapter_desc().map(|d| d.DedicatedVideoMemory as u64))
++            .unwrap_or(0)
++    }
++
++    /// The host adapter's description, where DXGI gives it.
++    pub(crate) fn adapter_desc(&self) -> Option<DXGI_ADAPTER_DESC1> {
++        // SAFETY: a plain query of a live adapter.
++        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok())
+     }
+ 
+     /// The host adapter's name as its driver gives it (`DXGI_ADAPTER_DESC1::Description`).
+diff --git a/crates/mothercore-gpu/src/lib.rs b/crates/mothercore-gpu/src/lib.rs
+index 3e71253..4575daa 100644
+--- a/crates/mothercore-gpu/src/lib.rs
++++ b/crates/mothercore-gpu/src/lib.rs
+@@ -164,6 +164,7 @@ mod stall_log;
+ pub use stall_log::stall_log_to;
+ pub mod streamed;
+ pub mod tablefill;
++mod uma;
+ mod vmcalls;
+ mod watch;
+ pub mod wcheap;
+diff --git a/crates/mothercore-gpu/src/overlay/sensors.rs b/crates/mothercore-gpu/src/overlay/sensors.rs
+index 8334f74..13324d3 100644
+--- a/crates/mothercore-gpu/src/overlay/sensors.rs
++++ b/crates/mothercore-gpu/src/overlay/sensors.rs
+@@ -108,6 +108,7 @@ fn hardware_names_are_short() {
+     assert_eq!(short_gpu("AMD Radeon RX 7800 XT"), "RX 7800 XT");
+     assert_eq!(short_gpu("NVIDIA GeForce RTX 3060 Laptop GPU"), "RTX 3060 Laptop");
+     assert_eq!(short_gpu("Intel(R) Arc(TM) A770 Graphics"), "Arc A770");
++    assert_eq!(short_gpu("Intel(R) Arc(TM) 140V GPU (16GB)"), "Arc 140V (16GB)");
+     assert_eq!(short_gpu("Microsoft Basic Render Driver"), "Microsoft Basic Render Driver");
+ }
+ 
+diff --git a/crates/mothercore-gpu/src/pager.rs b/crates/mothercore-gpu/src/pager.rs
+index 569f819..015d5da 100644
+--- a/crates/mothercore-gpu/src/pager.rs
++++ b/crates/mothercore-gpu/src/pager.rs
+@@ -327,8 +327,10 @@ fn lower_budget() {
+     let mut physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+     // A card budget the launch named (`--card-budget`) below the card's memory sizes it as a
+     // card of that much (how a smaller card is played on a larger one to measure it).
++    // Memory shared with the PC has no size of its own: the launch's stands either way.
+     let named = crate::cardmem::asked();
+-    if named != 0 && named < physical {
++    let shared = crate::host::host().is_some_and(|h| crate::uma::of_host(h).is_some());
++    if named != 0 && (named < physical || shared) {
+         physical = named;
+     }
+     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+diff --git a/crates/mothercore-gpu/src/uma.rs b/crates/mothercore-gpu/src/uma.rs
+new file mode 100644
+index 0000000..bb2a8c6
+--- /dev/null
++++ b/crates/mothercore-gpu/src/uma.rs
+@@ -0,0 +1,101 @@
++//! Graphics that share the PC's memory (UMA: Intel's Arc 140V and other integrated graphics).
++//!
++//! DXGI's `DedicatedVideoMemory` of such an adapter is the small part the firmware set aside
++//! (often 128 MB), not what it can use, so everything sized by the card's memory took it for a
++//! card of 128 MB. Its budget is the other way round: the system counts the shared memory as
++//! the adapter's own, up to about half of the RAM, which the title and Windows need too.
++//! Both are replaced by one figure ([`treated_as`]): the size of the separate card the adapter
++//! is played as. `--card-budget` names another.
++
++use std::sync::OnceLock;
++
++use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_DATA_ARCHITECTURE1, ID3D12Device};
++use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
++
++/// The least an adapter is played as, where it can use that much: the smallest card the
++/// layer's own sizes are made for.
++const LEAST: u64 = 6 << 30;
++
++/// The card memory an adapter that shares the PC's `ram` is played as: a quarter of the RAM
++/// (32 GB: an 8 GB card), at least [`LEAST`], never past what the adapter can use, and never
++/// under what is set aside for it alone.
++fn treated_as(dedicated: u64, shared: u64, ram: u64) -> u64 {
++    (ram / 4).max(LEAST).min(dedicated.saturating_add(shared)).max(dedicated)
++}
++
++/// Whether `device` shares the PC's memory (`D3D12_FEATURE_ARCHITECTURE1.UMA`).
++fn shares_memory(device: &ID3D12Device) -> bool {
++    let mut a = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
++    // SAFETY: a plain query into a struct of its size.
++    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut a).cast(), size_of_val(&a) as u32) }.is_ok()
++        && a.UMA.as_bool()
++}
++
++fn installed_ram() -> u64 {
++    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
++    // SAFETY: plain data the call fills in.
++    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
++    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
++    // SAFETY: a sized structure.
++    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
++}
++
++/// What `device` on the adapter `desc` is played as, in bytes; `None` for a separate card.
++pub(crate) fn card_memory(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1) -> Option<u64> {
++    shares_memory(device).then(|| treated_as(desc.DedicatedVideoMemory as u64, desc.SharedSystemMemory as u64, installed_ram()))
++}
++
++/// [`card_memory`] of the host device, asked once. Takes the host it is asked for: it is read
++/// where the host may not be published yet.
++pub(crate) fn of_host(host: &crate::host::Host) -> Option<u64> {
++    static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
++    *MEMORY.get_or_init(|| {
++        let bytes = card_memory(&host.device, &host.adapter_desc()?)?;
++        tracing::info!(
++            "card memory: this adapter shares the PC's memory; played as a card of {} MB (--card-budget names another)",
++            bytes >> 20
++        );
++        Some(bytes)
++    })
++}
++
++/// The budget to go by: the launch's (`asked`, 0 for none) or, on an adapter that shares the
++/// PC's memory, what it is played as; never past the system's.
++pub(crate) fn budget(system: u64, asked: u64, uma: Option<u64>) -> u64 {
++    match (asked, uma) {
++        (0, None) => system,
++        (0, Some(bytes)) => system.min(bytes),
++        (asked, _) => system.min(asked),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const GB: u64 = 1 << 30;
++    const MB: u64 = 1 << 20;
++
++    #[test]
++    fn shared_memory_is_played_as_a_card_of_a_quarter_of_the_ram() {
++        // 32 GB (31.5 usable), 128 MB set aside, 16 GB shared: an 8 GB card.
++        let v = treated_as(128 * MB, 16 * GB, 31 * GB + GB / 2);
++        assert!(v > 7 * GB && v < 8 * GB);
++        // 16 GB: the least, not a 4 GB card.
++        assert_eq!(treated_as(128 * MB, 8 * GB, 15 * GB + GB / 2), 6 * GB);
++        // Never past what the adapter can use, nor under what is its own.
++        assert_eq!(treated_as(128 * MB, 4 * GB, 8 * GB), 4 * GB + 128 * MB);
++        assert_eq!(treated_as(48 * GB, 8 * GB, 16 * GB), 48 * GB);
++        // The RAM not told: the least.
++        assert_eq!(treated_as(128 * MB, 16 * GB, 0), 6 * GB);
++    }
++
++    #[test]
++    fn the_budget_is_capped_on_shared_memory_unless_the_launch_names_one() {
++        assert_eq!(budget(15 * GB, 0, None), 15 * GB);
++        assert_eq!(budget(15 * GB, 0, Some(8 * GB)), 8 * GB);
++        assert_eq!(budget(5 * GB, 0, Some(8 * GB)), 5 * GB);
++        assert_eq!(budget(15 * GB, 10 * GB, Some(8 * GB)), 10 * GB);
++        assert_eq!(budget(15 * GB, 6 * GB, None), 6 * GB);
++    }
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 9df4a22..7005c55 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -8,7 +8,7 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
+ 
+ | Command | Description |
+ |---|---|
+-| `mothercore.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
++| `mothercore.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. On graphics that share the PC's memory (Intel Arc 140V and other integrated ones) the default is a quarter of the RAM, at least 6 GB, and `--card-budget` replaces it. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
+ | `mothercore.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `mothercore.exe` (no Admin needed). |
+ | `mothercore.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Mothercore (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
+ | `mothercore.exe nv-profile --remove` | Removes the `"Mothercore (shader heap)"` NVIDIA profile (requires Administrator). |
